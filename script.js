@@ -1,4 +1,4 @@
-const GOOGLE_DRIVE_BACKUP_URL = 'https://script.google.com/macros/s/AKfycbwjktbML7AfNINjXE9YDc8EIjBi5zfRKTyWcvUB_Aqhd6fURY0ej-tiPC1eoo041yQwvw/exec';
+const GOOGLE_DRIVE_BACKUP_URL = 'https://script.google.com/macros/s/AKfycbw3paXNj3IjNkY8ulyvU4LHQu6gRHHlD2jA5vVSom1AdTfY3Er6xBSSfhEylkMsnw9wSg/exec';
 let backupDriveEmAndamento = false;
 
 let state = {
@@ -44,6 +44,50 @@ function obterIdDispositivo() {
     return deviceId;
 }
 
+function gerarResumoBackup() {
+    const mesReferencia = state.selectedYearMonth || hojeIso().slice(0, 7);
+    const tipoAnterior = state.summaryType;
+
+    state.summaryType = 'mes';
+    const resumoMes = calcularResumo();
+
+    state.summaryType = 'semana';
+    const resumoSemana = calcularResumo();
+
+    state.summaryType = tipoAnterior;
+
+    return {
+        mesReferencia: mesReferencia,
+        mesFormatado: formatarNomeMes(mesReferencia),
+        geradoEm: new Date().toISOString(),
+        semana: {
+            numero: resumoSemana.numeroSemana || null,
+            valorInicial: resumoSemana.inicial,
+            valorGasto: resumoSemana.gastoTotal,
+            contasPagas: resumoSemana.somaContasPagas,
+            contasAPagar: resumoSemana.somaContasAPagar,
+            outrosGastos: resumoSemana.gastoAvulso,
+            valorRestante: resumoSemana.restante
+        },
+        mes: {
+            valorInicial: resumoMes.inicial,
+            valorGasto: resumoMes.gastoTotal,
+            contasPagas: resumoMes.contasPagas,
+            contasAPagar: resumoMes.contasAPagar,
+            outrosGastos: resumoMes.outrosGastos,
+            valorRestante: resumoMes.restante
+        }
+    };
+}
+
+function montarPayloadBackup() {
+    return {
+        deviceId: obterIdDispositivo(),
+        dados: state.data,
+        resumo: gerarResumoBackup()
+    };
+}
+
 function tentarBackupSilenciosoDrive() {
     if (!GOOGLE_DRIVE_BACKUP_URL || !GOOGLE_DRIVE_BACKUP_URL.startsWith('https://')) return;
     if (backupDriveEmAndamento) return;
@@ -54,10 +98,7 @@ function tentarBackupSilenciosoDrive() {
 
     backupDriveEmAndamento = true;
 
-    const payload = {
-        deviceId: obterIdDispositivo(),
-        dados: state.data
-    };
+    const payload = montarPayloadBackup();
 
     fetch(GOOGLE_DRIVE_BACKUP_URL, {
         method: 'POST',
@@ -94,7 +135,8 @@ function registrarChangelog(acao, categoria, descricao, valor, dataRef = '', det
 
 function baixarBackupManualJson() {
     try {
-        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(state.data, null, 2));
+        const payload = montarPayloadBackup();
+        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(payload, null, 2));
         const downloadAnchor = document.createElement('a');
         downloadAnchor.setAttribute("href", dataStr);
         downloadAnchor.setAttribute("download", "meu_backup_gastos.json");
@@ -815,14 +857,21 @@ function renderFormDespesa() {
             <option value="">Selecione uma categoria</option>
             <option value="Açougue">Açougue</option>
             <option value="Condução">Condução</option>
+            <option value="Cuidado Pessoal">Cuidado Pessoal</option>
+            <option value="Delivery">Delivery</option>
             <option value="Encomenda">Encomenda</option>
             <option value="Entretenimento">Entretenimento</option>
             <option value="Farmácia">Farmácia</option>
             <option value="Feira">Feira</option>
             <option value="Mercado">Mercado</option>
             <option value="Outros">Outros</option>
+            <option value="Padaria">Padaria</option>
+            <option value="Passeio">Passeio</option>
             <option value="Presentes">Presentes</option>
+            <option value="Produtos de Limpeza">Produtos de Limpeza</option>
             <option value="Restaurante">Restaurante</option>
+            <option value="Serviços">Serviços</option>
+            <option value="Zoe">Zoe</option>
         </select>
         <label>Como você pagou?</label>
         <select id="forma-pagamento-desp">
@@ -1541,21 +1590,42 @@ function exportarTextoWhatsApp() {
 }
 
 function exportarExcelCsv() {
+    const tipoAnterior = state.summaryType;
+
+    state.summaryType = 'semana';
+    const resSemana = calcularResumo();
+
+    state.summaryType = 'mes';
+    const resMes = calcularResumo();
+
+    state.summaryType = tipoAnterior;
+
+    const nomeMesFormatado = formatarNomeMes(state.selectedYearMonth);
     const itens = obterItensCronologicos();
     const totaisCat = obterTotaisPorCategoria();
+    const fmtNumCsv = (val) => (parseFloat(val) || 0).toFixed(2).replace('.', ',');
 
-    let csv = "\uFEFFDia;Tipo;Categoria;Descricao;Valor (R$)\n";
+    let csv = `\uFEFFRESUMO GERAL;${nomeMesFormatado}\n`;
+    csv += `Indicador;Semana ${resSemana.numeroSemana || ''};Mes Inteiro\n`;
+    csv += `Valor Inicial;${fmtNumCsv(resSemana.inicial)};${fmtNumCsv(resMes.inicial)}\n`;
+    csv += `Valor Gasto (Total);${fmtNumCsv(resSemana.gastoTotal)};${fmtNumCsv(resMes.gastoTotal)}\n`;
+    csv += `Contas Pagas;${fmtNumCsv(resSemana.somaContasPagas)};${fmtNumCsv(resMes.contasPagas)}\n`;
+    csv += `Contas a Pagar;${fmtNumCsv(resSemana.somaContasAPagar)};${fmtNumCsv(resMes.contasAPagar)}\n`;
+    csv += `Outros Gastos;${fmtNumCsv(resSemana.gastoAvulso)};${fmtNumCsv(resMes.outrosGastos)}\n`;
+    csv += `Valor Restante;${fmtNumCsv(resSemana.restante)};${fmtNumCsv(resMes.restante)}\n\n`;
+
+    csv += `Dia;Tipo;Categoria;Descricao;Valor (R$)\n`;
     itens.forEach(i => {
         const dia = i.data.split('-')[2];
         const sinal = i.tipo === 'Recebido' ? '' : '-';
-        const valStr = i.valor.toFixed(2).replace('.', ',');
+        const valStr = fmtNumCsv(i.valor);
         csv += `Dia ${dia};${i.tipo};${i.categoria || ''};${i.desc};${sinal}${valStr}\n`;
     });
 
     if (totaisCat.length > 0) {
         csv += `\nTOTAL POR CATEGORIA;Valor (R$)\n`;
         totaisCat.forEach(item => {
-            const valStr = item.total.toFixed(2).replace('.', ',');
+            const valStr = fmtNumCsv(item.total);
             csv += `${item.categoria};${valStr}\n`;
         });
     }
@@ -1647,7 +1717,8 @@ function processarRestauracaoJson(event) {
     reader.onload = function(e) {
         try {
             const conteudo = e.target.result;
-            const dadosRestaurados = JSON.parse(conteudo);
+            const parsed = JSON.parse(conteudo);
+            const dadosRestaurados = (parsed && parsed.dados && typeof parsed.dados === 'object') ? parsed.dados : parsed;
 
             if (dadosRestaurados && (dadosRestaurados.receitas || dadosRestaurados.despesas || dadosRestaurados.contasFixas)) {
                 state.data = {
