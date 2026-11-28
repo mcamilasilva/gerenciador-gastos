@@ -143,6 +143,82 @@ function obterUltimoDiaMes(yearMonth) {
     return new Date(ano, mes, 0).getDate();
 }
 
+function obterMesAnterior(yearMonth) {
+    let [ano, mes] = yearMonth.split('-').map(Number);
+    mes -= 1;
+    if (mes < 1) { mes = 12; ano--; }
+    return `${ano}-${String(mes).padStart(2, '0')}`;
+}
+
+function obterLimiteCorteInicioMesIso(yearMonth) {
+    const [ano, mes] = yearMonth.split('-').map(Number);
+    const dia1 = new Date(ano, mes - 1, 1, 12, 0, 0);
+    const diaSemana1 = dia1.getDay();
+    const diasAteDomingo = diaSemana1 === 0 ? 0 : (7 - diaSemana1);
+    const diaPrimeiroDomingo = 1 + diasAteDomingo;
+    const diaCorte = Math.min(4, diaPrimeiroDomingo);
+    return `${ano}-${String(mes).padStart(2, '0')}-${String(diaCorte).padStart(2, '0')}`;
+}
+
+function calcularRestanteBrutoMes(yearMonth) {
+    const recebido = arredondar(
+        state.data.receitas
+            .filter(r => r.dataIso && r.dataIso.startsWith(yearMonth))
+            .reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0)
+    );
+
+    let totalContasPagasMes = 0;
+    let totalContasPendentesMes = 0;
+    state.data.contasFixas.forEach(c => {
+        const inicioOk = c.mesInicioIso <= yearMonth;
+        const fimOk = !c.mesFimIso || c.mesFimIso >= yearMonth;
+        if (!inicioOk || !fimOk) return;
+
+        const pagamentoInfo = state.data.pagamentosContas[`${c.id}_${yearMonth}`];
+        if (pagamentoInfo !== undefined && pagamentoInfo.valor !== undefined) {
+            totalContasPagasMes += parseFloat(pagamentoInfo.valor) || 0;
+        } else {
+            totalContasPendentesMes += parseFloat(c.valorMedio) || 0;
+        }
+    });
+
+    const contasFixasTotalMes = arredondar(totalContasPagasMes + totalContasPendentesMes);
+    const avulsas = arredondar(
+        state.data.despesas
+            .filter(d => d.dataIso && d.dataIso.startsWith(yearMonth))
+            .reduce((acc, d) => acc + (parseFloat(d.valor) || 0), 0)
+    );
+
+    const gastoTotalMes = arredondar(avulsas + contasFixasTotalMes);
+    return arredondar(recebido - gastoTotalMes);
+}
+
+function obterSaldoMesAnteriorParaGasto(yearMonth) {
+    const mesAnt = obterMesAnterior(yearMonth);
+    const sobraAnterior = calcularRestanteBrutoMes(mesAnt);
+    if (sobraAnterior <= 0) return 0;
+
+    // Se o usuário adicionou recebimento até o dia 3 do mês atual, a sobra anterior é considerada guardada
+    const teveRecebimentoAteDia3 = state.data.receitas.some(r =>
+        r.dataIso &&
+        r.dataIso >= `${yearMonth}-01` &&
+        r.dataIso <= `${yearMonth}-03`
+    );
+    if (teveRecebimentoAteDia3) return 0;
+
+    const limiteCorteIso = obterLimiteCorteInicioMesIso(yearMonth);
+    const hojeIsoStr = hojeIso();
+    const dataReferencia = hojeIsoStr.startsWith(yearMonth)
+        ? hojeIsoStr
+        : (hojeIsoStr < `${yearMonth}-01` ? `${yearMonth}-01` : `${yearMonth}-05`);
+
+    if (dataReferencia <= limiteCorteIso) {
+        return sobraAnterior;
+    }
+
+    return 0;
+}
+
 function aplicarMascaraMoeda(input) {
     let valorLimpo = input.value.replace(/\D/g, '');
     if (!valorLimpo) {
@@ -236,6 +312,7 @@ function calcularDadosSemanais(yearMonth) {
     const diasNoMes = obterUltimoDiaMes(yearMonth);
     const fimCicloIso = semanas.length > 0 ? semanas[semanas.length - 1].fimIso : `${yearMonth}-${String(diasNoMes).padStart(2, '0')}`;
     const hojeIsoStr = hojeIso();
+    const saldoMesAnteriorTransferido = obterSaldoMesAnteriorParaGasto(yearMonth);
 
     const receitasMes = state.data.receitas
         .filter(r => r.dataIso && r.dataIso.startsWith(yearMonth))
@@ -243,7 +320,7 @@ function calcularDadosSemanais(yearMonth) {
         .sort((a, b) => a.dataIso.localeCompare(b.dataIso));
 
     const recebidoMes = arredondar(
-        receitasMes.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0)
+        receitasMes.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0) + saldoMesAnteriorTransferido
     );
 
     let contasAtivas = [];
@@ -348,7 +425,11 @@ function calcularDadosSemanais(yearMonth) {
         });
 
         const receitasNaSemana = receitasMes.filter(r => r.dataIso >= sem.inicioIso && r.dataIso <= sem.fimIso);
-        const totalRecebidoNaSemana = receitasNaSemana.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0);
+        let totalRecebidoNaSemana = receitasNaSemana.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0);
+
+        if (idx === 0 && saldoMesAnteriorTransferido > 0) {
+            totalRecebidoNaSemana = arredondar(totalRecebidoNaSemana + saldoMesAnteriorTransferido);
+        }
 
         const diasRestantesCiclo = diasEntreInclusivo(sem.inicioIso, fimCicloIso);
         let saldoRestanteCiclo = diasRestantesCiclo * taxaDiariaAtual;
@@ -423,11 +504,12 @@ function calcularDadosBannerHome() {
     const mesAtual = hoje.getMonth() + 1;
 
     const isPassado = (ano < anoAtual) || (ano === anoAtual && mes < mesAtual);
+    const saldoMesAnteriorTransferido = obterSaldoMesAnteriorParaGasto(state.selectedYearMonth);
 
     const recebido = arredondar(
         state.data.receitas
             .filter(r => r.dataIso && r.dataIso.startsWith(state.selectedYearMonth))
-            .reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0)
+            .reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0) + saldoMesAnteriorTransferido
     );
 
     let totalContasPagasMes = 0;
