@@ -1,9 +1,16 @@
-const GOOGLE_DRIVE_BACKUP_URL = 'https://script.google.com/macros/s/AKfycbw3paXNj3IjNkY8ulyvU4LHQu6gRHHlD2jA5vVSom1AdTfY3Er6xBSSfhEylkMsnw9wSg/exec';
+const GOOGLE_DRIVE_BACKUP_URL = 'https://script.google.com/macros/s/AKfycbz6s4-gWbZWW0lx7mvjF1R0OR-ULmMFtG3fc_V6I_yU649OpANsK7jCu5DxuS_Q_jPYcg/exec';
 let backupDriveEmAndamento = false;
+
+const fmtMoeda = (val) => {
+    const num = parseFloat(val);
+    return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(isNaN(num) ? 0 : num);
+};
+const arredondar = (val) => Math.round(((isNaN(val) ? 0 : val) + Number.EPSILON) * 100) / 100;
+const hojeIso = () => new Date().toLocaleDateString('sv-SE');
 
 let state = {
     currentScreen: 'home',
-    selectedYearMonth: new Date().toISOString().slice(0, 7),
+    selectedYearMonth: hojeIso().slice(0, 7),
     data: loadData(),
     summaryType: 'mes',
     successMessage: 'salvo',
@@ -31,8 +38,17 @@ function loadData() {
 }
 
 function saveData() {
-    localStorage.setItem('meus_gastos_data', JSON.stringify(state.data));
-    tentarBackupSilenciosoDrive();
+    try {
+        localStorage.setItem('meus_gastos_data', JSON.stringify(state.data));
+    } catch (e) {
+        console.warn('Falha ao salvar no localStorage:', e);
+    }
+
+    try {
+        tentarBackupSilenciosoDrive();
+    } catch (e) {
+        console.warn('Falha ao iniciar backup silencioso:', e);
+    }
 }
 
 function obterIdDispositivo() {
@@ -96,22 +112,36 @@ function tentarBackupSilenciosoDrive() {
     const ultimoBackup = localStorage.getItem('meus_gastos_last_drive_backup');
     if (ultimoBackup === hoje) return;
 
-    backupDriveEmAndamento = true;
+    let payload;
+    try {
+        payload = montarPayloadBackup();
+    } catch (err) {
+        console.warn('Falha ao montar payload de backup:', err);
+        return;
+    }
 
-    const payload = montarPayloadBackup();
+    backupDriveEmAndamento = true;
 
     fetch(GOOGLE_DRIVE_BACKUP_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify(payload)
     })
-    .then(res => res.ok ? res.json() : null)
+    .then(res => res && res.ok ? res.json() : null)
     .then(resposta => {
         if (resposta && resposta.status === 'ok') {
             localStorage.setItem('meus_gastos_last_drive_backup', hoje);
+        } else if (resposta && resposta.status === 'limite_atingido') {
+            console.warn('Limite diário de backup no Google Drive atingido.');
+        } else if (resposta && resposta.status === 'erro') {
+            console.warn('Erro retornado pelo backup no Google Drive:', resposta.detalhe || resposta.mensagem || '');
+        } else {
+            console.warn('Resposta inesperada do Google Drive backup:', resposta);
         }
     })
-    .catch(() => {})
+    .catch((err) => {
+        console.warn('Falha ao enviar backup silencioso para o Drive:', err);
+    })
     .finally(() => {
         backupDriveEmAndamento = false;
     });
@@ -148,13 +178,6 @@ function baixarBackupManualJson() {
     }
 }
 
-const fmtMoeda = (val) => {
-    const num = parseFloat(val);
-    return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(isNaN(num) ? 0 : num);
-};
-const arredondar = (val) => Math.round(((isNaN(val) ? 0 : val) + Number.EPSILON) * 100) / 100;
-const hojeIso = () => new Date().toISOString().slice(0, 10);
-
 function parseIsoLocal(isoStr) {
     const [y, m, d] = isoStr.split('-').map(Number);
     return new Date(y, m - 1, d, 12, 0, 0);
@@ -189,6 +212,13 @@ function obterMesAnterior(yearMonth) {
     let [ano, mes] = yearMonth.split('-').map(Number);
     mes -= 1;
     if (mes < 1) { mes = 12; ano--; }
+    return `${ano}-${String(mes).padStart(2, '0')}`;
+}
+
+function obterProximoMes(yearMonth) {
+    let [ano, mes] = yearMonth.split('-').map(Number);
+    mes += 1;
+    if (mes > 12) { mes = 1; ano++; }
     return `${ano}-${String(mes).padStart(2, '0')}`;
 }
 
@@ -235,30 +265,54 @@ function calcularRestanteBrutoMes(yearMonth) {
     return arredondar(recebido - gastoTotalMes);
 }
 
-function obterSaldoMesAnteriorParaGasto(yearMonth) {
+function calcularTransferenciaEntreMeses(yearMonth) {
     const mesAnt = obterMesAnterior(yearMonth);
-    const sobraAnterior = calcularRestanteBrutoMes(mesAnt);
-    if (sobraAnterior <= 0) return 0;
+    const saldoBrutoAnterior = calcularRestanteBrutoMes(mesAnt);
+    if (saldoBrutoAnterior === 0) return 0;
 
-    // Se o usuário adicionou recebimento até o dia 3 do mês atual, a sobra anterior é considerada guardada
-    const teveRecebimentoAteDia3 = state.data.receitas.some(r =>
-        r.dataIso &&
-        r.dataIso >= `${yearMonth}-01` &&
-        r.dataIso <= `${yearMonth}-03`
-    );
-    if (teveRecebimentoAteDia3) return 0;
+    // Saldo negativo sempre transfere para o mês atual e é absorvido por ele
+    if (saldoBrutoAnterior < 0) {
+        return saldoBrutoAnterior;
+    }
 
+    // Saldo positivo: até o corte (exclusive), apenas o que foi gasto antes do primeiro recebimento
+    // é transferido; se não houver recebimento antes do corte e a data estiver antes do corte, transfere tudo
     const limiteCorteIso = obterLimiteCorteInicioMesIso(yearMonth);
     const hojeIsoStr = hojeIso();
     const dataReferencia = hojeIsoStr.startsWith(yearMonth)
         ? hojeIsoStr
-        : (hojeIsoStr < `${yearMonth}-01` ? `${yearMonth}-01` : `${yearMonth}-05`);
+        : (hojeIsoStr < `${yearMonth}-01` ? `${yearMonth}-01` : limiteCorteIso);
 
-    if (dataReferencia <= limiteCorteIso) {
-        return sobraAnterior;
+    const receitasNoCorte = state.data.receitas
+        .filter(r => r.dataIso && r.dataIso >= `${yearMonth}-01` && r.dataIso < limiteCorteIso)
+        .sort((a, b) => a.dataIso.localeCompare(b.dataIso));
+
+    const primeiroRecebimento = receitasNoCorte[0];
+
+    if (primeiroRecebimento) {
+        const gastosAntesRecebimento = arredondar(
+            state.data.despesas
+                .filter(d => d.dataIso && d.dataIso >= `${yearMonth}-01` && d.dataIso < primeiroRecebimento.dataIso)
+                .reduce((acc, d) => acc + (parseFloat(d.valor) || 0), 0)
+        );
+        return arredondar(Math.min(saldoBrutoAnterior, gastosAntesRecebimento));
+    }
+
+    if (dataReferencia < limiteCorteIso) {
+        return saldoBrutoAnterior;
     }
 
     return 0;
+}
+
+function calcularSaldoFechamentoMes(yearMonth) {
+    const bruto = calcularRestanteBrutoMes(yearMonth);
+    const proxMes = obterProximoMes(yearMonth);
+    const transferidoParaProximo = calcularTransferenciaEntreMeses(proxMes);
+
+    // Ex.: sobrou +200 no mês anterior e o mês seguinte usou +100 -> resta 100 no mês anterior
+    // Ex.: faltou -50 no mês anterior e o mês seguinte absorveu -50 -> resta 0 no mês anterior
+    return arredondar(bruto - transferidoParaProximo);
 }
 
 function aplicarMascaraMoeda(input) {
@@ -354,7 +408,7 @@ function calcularDadosSemanais(yearMonth) {
     const diasNoMes = obterUltimoDiaMes(yearMonth);
     const fimCicloIso = semanas.length > 0 ? semanas[semanas.length - 1].fimIso : `${yearMonth}-${String(diasNoMes).padStart(2, '0')}`;
     const hojeIsoStr = hojeIso();
-    const saldoMesAnteriorTransferido = obterSaldoMesAnteriorParaGasto(yearMonth);
+    const saldoTransferidoMesAnterior = calcularTransferenciaEntreMeses(yearMonth);
 
     const receitasMes = state.data.receitas
         .filter(r => r.dataIso && r.dataIso.startsWith(yearMonth))
@@ -362,7 +416,7 @@ function calcularDadosSemanais(yearMonth) {
         .sort((a, b) => a.dataIso.localeCompare(b.dataIso));
 
     const recebidoMes = arredondar(
-        receitasMes.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0) + saldoMesAnteriorTransferido
+        receitasMes.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0) + saldoTransferidoMesAnterior
     );
 
     let contasAtivas = [];
@@ -469,16 +523,16 @@ function calcularDadosSemanais(yearMonth) {
         const receitasNaSemana = receitasMes.filter(r => r.dataIso >= sem.inicioIso && r.dataIso <= sem.fimIso);
         let totalRecebidoNaSemana = receitasNaSemana.reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0);
 
-        if (idx === 0 && saldoMesAnteriorTransferido > 0) {
-            totalRecebidoNaSemana = arredondar(totalRecebidoNaSemana + saldoMesAnteriorTransferido);
+        if (idx === 0 && saldoTransferidoMesAnterior !== 0) {
+            totalRecebidoNaSemana = arredondar(totalRecebidoNaSemana + saldoTransferidoMesAnterior);
         }
 
         const diasRestantesCiclo = diasEntreInclusivo(sem.inicioIso, fimCicloIso);
         let saldoRestanteCiclo = diasRestantesCiclo * taxaDiariaAtual;
 
-        if (totalRecebidoNaSemana > 0) {
+        if (totalRecebidoNaSemana !== 0) {
             let valorNovo = totalRecebidoNaSemana;
-            if (saldoReservadoContas > 0) {
+            if (valorNovo > 0 && saldoReservadoContas > 0) {
                 const abatimentoContas = Math.min(valorNovo, saldoReservadoContas);
                 valorNovo -= abatimentoContas;
                 saldoReservadoContas = arredondar(saldoReservadoContas - abatimentoContas);
@@ -491,7 +545,14 @@ function calcularDadosSemanais(yearMonth) {
             saldoReservadoContas = 0;
         }
 
-        taxaDiariaAtual = diasRestantesCiclo > 0 ? (saldoRestanteCiclo / diasRestantesCiclo) : 0;
+        // Se houver recebimento no meio da semana (ex.: dia 2), rateia o saldo a partir da data do recebimento
+        // pelos dias restantes até o fim do ciclo para não diluir indevidamente em dias anteriores ao recebimento
+        let dataBaseTaxa = sem.inicioIso;
+        if (receitasNaSemana.length > 0 && receitasNaSemana[0].dataIso > dataBaseTaxa && receitasNaSemana[0].dataIso <= fimCicloIso) {
+            dataBaseTaxa = receitasNaSemana[0].dataIso;
+        }
+        const diasParaTaxa = diasEntreInclusivo(dataBaseTaxa, fimCicloIso);
+        taxaDiariaAtual = diasParaTaxa > 0 ? (saldoRestanteCiclo / diasParaTaxa) : 0;
 
         const valorBaseSemana = arredondar(taxaDiariaAtual * sem.diasNaSemana);
         const recebidoSemana = arredondar(valorBaseSemana + somaContasSemana);
@@ -546,12 +607,12 @@ function calcularDadosBannerHome() {
     const mesAtual = hoje.getMonth() + 1;
 
     const isPassado = (ano < anoAtual) || (ano === anoAtual && mes < mesAtual);
-    const saldoMesAnteriorTransferido = obterSaldoMesAnteriorParaGasto(state.selectedYearMonth);
+    const saldoTransferidoMesAnterior = calcularTransferenciaEntreMeses(state.selectedYearMonth);
 
     const recebido = arredondar(
         state.data.receitas
             .filter(r => r.dataIso && r.dataIso.startsWith(state.selectedYearMonth))
-            .reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0) + saldoMesAnteriorTransferido
+            .reduce((acc, r) => acc + (parseFloat(r.valor) || 0), 0) + saldoTransferidoMesAnterior
     );
 
     let totalContasPagasMes = 0;
@@ -584,7 +645,8 @@ function calcularDadosBannerHome() {
     if (restanteMes < 0) corBorda = '#dc2626';
 
     if (isPassado) {
-        const restoFinal = isNaN(restanteMes) ? 0 : restanteMes;
+        const fechamentoMesPassado = calcularSaldoFechamentoMes(state.selectedYearMonth);
+        const restoFinal = isNaN(fechamentoMesPassado) ? 0 : fechamentoMesPassado;
         const isNegativo = restoFinal < 0;
         const corValor = isNegativo ? '#dc2626' : '#047857';
         const tituloCard = isNegativo ? 'Valor que faltou:' : 'Valor que sobrou guardado:';
@@ -593,7 +655,7 @@ function calcularDadosBannerHome() {
             <div style="color: #334155; font-size: 16px; margin-bottom: 4px;">${tituloCard}</div>
             <span style="font-size: 26px; font-weight: 800; color: ${corValor};">${fmtMoeda(restoFinal)}</span>
         `;
-        return { textoBanner, corBorda };
+        return { textoBanner, corBorda: isNegativo ? '#dc2626' : '#047857' };
     } else {
         const dadosSemestrais = calcularDadosSemanais(state.selectedYearMonth);
         const hojeIsoStr = hojeIso();
@@ -630,29 +692,38 @@ function calcularDadosBannerHome() {
 function render() {
     const app = document.getElementById('app');
     if (!app) return;
-    app.innerHTML = '';
 
     try {
         verificarContasVencendoHoje();
 
+        let view;
         switch (state.currentScreen) {
-            case 'home': app.appendChild(renderHome()); break;
-            case 'rec': app.appendChild(renderFormReceita()); break;
-            case 'desp': app.appendChild(renderFormDespesa()); break;
-            case 'conta': app.appendChild(renderFormContaFixa()); break;
-            case 'period': app.appendChild(renderChoosePeriod()); break;
-            case 'summary': app.appendChild(renderSummary()); break;
-            case 'success': app.appendChild(renderSuccess()); break;
-            case 'confirm-pagamento': app.appendChild(renderConfirmPagamento()); break;
+            case 'home': view = renderHome(); break;
+            case 'rec': view = renderFormReceita(); break;
+            case 'desp': view = renderFormDespesa(); break;
+            case 'conta': view = renderFormContaFixa(); break;
+            case 'period': view = renderChoosePeriod(); break;
+            case 'summary': view = renderSummary(); break;
+            case 'success': view = renderSuccess(); break;
+            case 'confirm-pagamento': view = renderConfirmPagamento(); break;
             default:
                 state.currentScreen = 'home';
-                app.appendChild(renderHome());
+                view = renderHome();
                 break;
         }
+
+        app.innerHTML = '';
+        if (view) app.appendChild(view);
     } catch (err) {
-        console.error("Erro no render:", err);
+        console.error('Erro no render:', err);
         state.currentScreen = 'home';
-        app.appendChild(renderHome());
+        try {
+            const fallbackView = renderHome();
+            app.innerHTML = '';
+            if (fallbackView) app.appendChild(fallbackView);
+        } catch (fallbackErr) {
+            app.innerHTML = '<div class="card"><h3>Erro ao carregar tela</h3><p>Seus dados continuam salvos no navegador.</p></div>';
+        }
     }
 }
 
@@ -869,6 +940,7 @@ function renderFormDespesa() {
             <option value="Passeio">Passeio</option>
             <option value="Presentes">Presentes</option>
             <option value="Produtos de Limpeza">Produtos de Limpeza</option>
+            <option value="Roupa">Roupa</option>
             <option value="Restaurante">Restaurante</option>
             <option value="Serviços">Serviços</option>
             <option value="Zoe">Zoe</option>
@@ -1077,7 +1149,7 @@ function excluirContaFixa(id) {
     if (confirm('Deseja realmente excluir esta conta fixa? Ela deixará de aparecer nas projeções deste mês e dos seguintes.')) {
         const [ano, mes] = state.selectedYearMonth.split('-').map(Number);
         const dataAnt = new Date(ano, mes - 2, 1);
-        conta.mesFimIso = dataAnt.toISOString().slice(0, 7);
+        conta.mesFimIso = dataAnt.toLocaleDateString('sv-SE').slice(0, 7);
         delete state.data.pagamentosContas[`${id}_${state.selectedYearMonth}`];
         registrarChangelog('Removido', 'Conta Fixa', conta.descricao, conta.valorMedio, state.selectedYearMonth, `Vencimento dia ${conta.diaVencimento}`);
         saveData();
@@ -1230,7 +1302,13 @@ function calcularResumo() {
         totalContasPendentes = arredondar(totalContasPendentes);
         const contasFixasTotal = arredondar(totalContasPagas + totalContasPendentes);
         const gastoTotalGeral = arredondar(contasFixasTotal + avulsas);
-        const restanteMes = arredondar(dadosSemanas.recebidoMes - gastoTotalGeral);
+
+        const [ano, mes] = state.selectedYearMonth.split('-').map(Number);
+        const hoje = new Date();
+        const isPassado = (ano < hoje.getFullYear()) || (ano === hoje.getFullYear() && mes < (hoje.getMonth() + 1));
+        const restanteMes = isPassado
+            ? calcularSaldoFechamentoMes(state.selectedYearMonth)
+            : arredondar(dadosSemanas.recebidoMes - gastoTotalGeral);
 
         return {
             inicial: dadosSemanas.recebidoMes,
